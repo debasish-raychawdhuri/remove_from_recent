@@ -8,40 +8,39 @@ use std::path::{Path, PathBuf};
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
+    let remove_images = args.len() == 1;
 
-    if args.len() < 2 {
-        eprintln!("Usage: {} <directory1> [directory2] ...", args[0]);
-        eprintln!("Removes all files in the specified directories from GNOME's recent files list.");
-        std::process::exit(1);
-    }
-
-    // Collect and canonicalize directory paths
-    let mut directories = Vec::new();
-    for dir_path in &args[1..] {
-        let path = PathBuf::from(dir_path);
-        if !path.exists() {
-            eprintln!(
-                "Warning: Directory '{}' does not exist, skipping.",
-                dir_path
-            );
-            continue;
+    let directories = if remove_images {
+        Vec::new()
+    } else {
+        let mut dirs = Vec::new();
+        for dir_path in &args[1..] {
+            let path = PathBuf::from(dir_path);
+            if !path.exists() {
+                eprintln!(
+                    "Warning: Directory '{}' does not exist, skipping.",
+                    dir_path
+                );
+                continue;
+            }
+            if !path.is_dir() {
+                eprintln!("Warning: '{}' is not a directory, skipping.", dir_path);
+                continue;
+            }
+            let canonical = path
+                .canonicalize()
+                .context(format!("Failed to canonicalize path: {}", dir_path))?;
+            dirs.push(canonical);
         }
-        if !path.is_dir() {
-            eprintln!("Warning: '{}' is not a directory, skipping.", dir_path);
-            continue;
+
+        if dirs.is_empty() {
+            eprintln!("Error: No valid directories provided.");
+            std::process::exit(1);
         }
-        let canonical = path
-            .canonicalize()
-            .context(format!("Failed to canonicalize path: {}", dir_path))?;
-        directories.push(canonical);
-    }
 
-    if directories.is_empty() {
-        eprintln!("Error: No valid directories provided.");
-        std::process::exit(1);
-    }
+        dirs
+    };
 
-    // Get path to GNOME's recently-used.xbel file
     let home = env::var("HOME").context("Failed to get HOME environment variable")?;
     let recent_file_path = PathBuf::from(home)
         .join(".local")
@@ -56,26 +55,38 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    // Read and process the XML file
     let xml_content =
         fs::read_to_string(&recent_file_path).context("Failed to read recently-used.xbel file")?;
 
-    let filtered_xml = remove_entries_from_directories(&xml_content, &directories)?;
+    let filter: Box<dyn Fn(&Path) -> bool> = if remove_images {
+        Box::new(is_image_file)
+    } else {
+        let dirs = directories.clone();
+        Box::new(move |path| should_remove(path, &dirs))
+    };
 
-    // Write back the filtered XML
+    let filtered_xml = remove_entries(&xml_content, &filter)?;
+
     fs::write(&recent_file_path, filtered_xml)
         .context("Failed to write updated recently-used.xbel file")?;
 
-    println!(
-        "Successfully removed entries from {} director{}.",
-        directories.len(),
-        if directories.len() == 1 { "y" } else { "ies" }
-    );
+    if remove_images {
+        println!("Successfully removed all image file entries.");
+    } else {
+        println!(
+            "Successfully removed entries from {} director{}.",
+            directories.len(),
+            if directories.len() == 1 { "y" } else { "ies" }
+        );
+    }
 
     Ok(())
 }
 
-fn remove_entries_from_directories(xml_content: &str, directories: &[PathBuf]) -> Result<String> {
+fn remove_entries<F>(xml_content: &str, should_remove: &F) -> Result<String>
+where
+    F: Fn(&Path) -> bool,
+{
     let mut reader = Reader::from_str(xml_content);
     reader.trim_text(false);
 
@@ -95,7 +106,6 @@ fn remove_entries_from_directories(xml_content: &str, directories: &[PathBuf]) -
 
                 if e.name().as_ref() == b"bookmark" {
                     bookmark_depth = current_depth;
-                    // Check if this bookmark should be skipped
                     if let Some(href) = e.attributes().find_map(|a| {
                         if let Ok(attr) = a {
                             if attr.key.as_ref() == b"href" {
@@ -105,9 +115,8 @@ fn remove_entries_from_directories(xml_content: &str, directories: &[PathBuf]) -
                         None
                     }) {
                         let href_str = String::from_utf8_lossy(&href);
-                        // Decode URL-encoded path (file://)
                         if let Some(file_path) = decode_file_uri(&href_str) {
-                            if should_remove(&file_path, directories) {
+                            if should_remove(&file_path) {
                                 skip_bookmark = true;
                                 removed_count += 1;
                             }
@@ -139,7 +148,6 @@ fn remove_entries_from_directories(xml_content: &str, directories: &[PathBuf]) -
 
                 if e.name().as_ref() == b"bookmark" {
                     bookmark_depth = current_depth;
-                    // Check if this bookmark should be skipped
                     if let Some(href) = e.attributes().find_map(|a| {
                         if let Ok(attr) = a {
                             if attr.key.as_ref() == b"href" {
@@ -150,7 +158,7 @@ fn remove_entries_from_directories(xml_content: &str, directories: &[PathBuf]) -
                     }) {
                         let href_str = String::from_utf8_lossy(&href);
                         if let Some(file_path) = decode_file_uri(&href_str) {
-                            if should_remove(&file_path, directories) {
+                            if should_remove(&file_path) {
                                 skip_bookmark = true;
                                 removed_count += 1;
                             }
@@ -197,7 +205,6 @@ fn remove_entries_from_directories(xml_content: &str, directories: &[PathBuf]) -
 
 fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     if let Some(path_str) = uri.strip_prefix("file://") {
-        // URL decode the path
         match urlencoding::decode(path_str) {
             Ok(decoded) => Some(PathBuf::from(decoded.to_string())),
             Err(_) => Some(PathBuf::from(path_str)),
@@ -214,4 +221,16 @@ fn should_remove(file_path: &Path, directories: &[PathBuf]) -> bool {
         }
     }
     false
+}
+
+fn is_image_file(file_path: &Path) -> bool {
+    if let Some(ext) = file_path.extension() {
+        let ext_lower = ext.to_string_lossy().to_lowercase();
+        matches!(
+            ext_lower.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tiff" | "tif" | "webp" | "svg" | "ico"
+        )
+    } else {
+        false
+    }
 }
